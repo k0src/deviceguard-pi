@@ -9,8 +9,18 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
+from deviceguard import Mode, ModeRejected
+from deviceguard_ntfy import Ntfy, RemoteBridge
+from deviceguard_service import DeviceGuardService
+
 PORT = 8765
 PATH_LOSS_EXPONENT = 2
+
+
+def estimate_distance(rssi, reference):
+    if rssi is None or reference is None:
+        return None
+    return 10 ** ((reference - rssi) / (10 * PATH_LOSS_EXPONENT))
 
 
 def read_rssi(interface, peer):
@@ -34,24 +44,31 @@ class ReadingsHandler(BaseHTTPRequestHandler):
     timeout = 3
 
     def do_GET(self):
+        guard = self.server.guard
+        if guard is not None and self.path == "/status":
+            self.send_json(guard.status())
+            return
         if self.path != "/reading":
             self.send_error(404)
             return
 
         config = self.server.config
-        reference = config.reference_rssi
+        if guard is not None:
+            status = guard.status()
+            self.send_json({key: status[key] for key in ("rssiDbm", "distanceMeters")})
+            return
         if config.sample_bind:
             rssi, reference, received_at = self.server.readings.latest
             if time.monotonic() - received_at > 5:
                 rssi = None
         else:
             rssi = read_rssi(config.interface, config.peer)
-        distance = None
-        if rssi is not None and reference is not None:
-            distance = 10 ** ((reference - rssi) / (10 * PATH_LOSS_EXPONENT))
+            reference = config.reference_rssi
+        self.send_json({"rssiDbm": rssi, "distanceMeters": estimate_distance(rssi, reference)})
 
-        body = json.dumps({"rssiDbm": rssi, "distanceMeters": distance}).encode("utf-8")
-        self.send_response(200)
+    def send_json(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
@@ -59,15 +76,18 @@ class ReadingsHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/sample" or not self.server.accepts_samples:
+        if not self.server.accepts_samples:
+            self.send_error(404)
+            return
+        if self.path == "/mode" and self.server.guard is not None:
+            self.change_mode()
+            return
+        if self.path != "/sample":
             self.send_error(404)
             return
 
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 128:
-                raise ValueError("Invalid sample length")
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = self.read_json()
             rssi = payload["rssiDbm"]
             reference = payload["referenceRssiDbm"]
             if any(
@@ -80,8 +100,29 @@ class ReadingsHandler(BaseHTTPRequestHandler):
             return
 
         self.server.readings.latest = (rssi, reference, time.monotonic())
+        if self.server.guard is not None:
+            self.server.guard.record_reading(estimate_distance(rssi, reference), rssi)
         self.send_response(204)
         self.end_headers()
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= 128:
+            raise ValueError("Invalid request length")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def change_mode(self):
+        try:
+            mode = Mode(self.read_json()["mode"])
+        except (ValueError, TypeError, KeyError):
+            self.send_json({"error": "Choose idle, away, or alarm."}, status=400)
+            return
+        try:
+            self.server.guard.set_mode(mode)
+        except ModeRejected as error:
+            self.send_json({"error": str(error), "status": self.server.guard.status()}, status=409)
+            return
+        self.send_json(self.server.guard.status())
 
     def log_message(self, format_string, *args):
         pass
@@ -95,7 +136,7 @@ def main():
         "--bind", required=True, help="IPv4 address of the Pi on the demo network"
     )
     parser.add_argument(
-        "--interface", default="wlan0", help="Wi-Fi interface connected to the laptop"
+        "--interface", help="Wi-Fi interface when measuring on the Pi"
     )
     parser.add_argument(
         "--peer", help="MAC address of the laptop when measuring on the Pi"
@@ -106,9 +147,24 @@ def main():
     parser.add_argument(
         "--sample-bind", help="Separate hotspot IP address for RSSI reported by the Mac"
     )
+    parser.add_argument("--state-db", help="SQLite file for DeviceGuard alarm state")
+    parser.add_argument("--ntfy-config", help="DeviceGuard ntfy pairing file")
     config = parser.parse_args()
 
+    ntfy = None
+    if config.ntfy_config:
+        if not config.state_db:
+            parser.error("--ntfy-config requires --state-db")
+        try:
+            ntfy = Ntfy.load(config.ntfy_config)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error("Invalid ntfy configuration: {}".format(exc))
+
     if not config.sample_bind:
+        if config.state_db:
+            parser.error("--state-db requires --sample-bind")
+        if not config.interface:
+            parser.error("--interface is required when measuring on the Pi")
         if not config.peer or not re.fullmatch(
             r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", config.peer
         ):
@@ -120,14 +176,25 @@ def main():
 
     readings = SimpleNamespace(latest=(None, None, 0))
     with ExitStack() as cleanup:
+        guard = None
+        if config.state_db:
+            guard = DeviceGuardService(config.state_db, notifications=ntfy is not None)
+        if guard is not None:
+            cleanup.callback(guard.close)
         servers = []
         for address in filter(None, (config.bind, config.sample_bind)):
             server = HTTPServer((address, PORT), ReadingsHandler)
             cleanup.callback(server.server_close)
             server.config = config
             server.readings = readings
+            server.guard = guard
             server.accepts_samples = address == config.sample_bind
             servers.append(server)
+
+        remote = RemoteBridge(ntfy, guard) if ntfy else None
+        if remote is not None:
+            cleanup.callback(remote.close)
+            remote.start()
 
         print(
             "iPhone readings: http://{}:{}/reading".format(config.bind, PORT),
@@ -135,9 +202,13 @@ def main():
         )
         try:
             while True:
-                ready, _, _ = select.select(servers, [], [])
+                ready, _, _ = select.select(servers, [], [], 1 if guard else None)
+                if guard is not None:
+                    guard.tick()
                 for server in ready:
                     server.handle_request()
+                if remote is not None:
+                    remote.step()
         except KeyboardInterrupt:
             pass
 

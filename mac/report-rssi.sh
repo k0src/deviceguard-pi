@@ -1,8 +1,13 @@
 #!/bin/bash
 set -e
 
-pi_address=192.168.37.1
-mac_address=192.168.37.2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "Usage: $0 PI_HOTSPOT_IPV4 MAC_IPV4 [NETMASK]" >&2
+  exit 1
+fi
+pi_address=$1
+mac_address=$2
+netmask=${3:-255.255.255.0}
 sudo -v
 wifi_if=$(LC_ALL=C sudo -n /usr/sbin/networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ {getline; print $2; exit}')
 if [ -z "$wifi_if" ]; then
@@ -10,7 +15,7 @@ if [ -z "$wifi_if" ]; then
   exit 1
 fi
 
-sudo /sbin/ifconfig "$wifi_if" inet "$mac_address" netmask 255.255.255.0 alias
+sudo /sbin/ifconfig "$wifi_if" inet "$mac_address" netmask "$netmask" alias
 trap 'sudo -n /sbin/ifconfig "$wifi_if" inet "$mac_address" -alias 2>/dev/null || true' EXIT
 trap 'exit 0' INT TERM
 

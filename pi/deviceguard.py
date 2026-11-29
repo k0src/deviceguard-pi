@@ -38,18 +38,19 @@ class AlarmController:
     EXIT_METERS = 5.0
     SIGNAL_TIMEOUT = 10.0
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, mode=Mode.IDLE, away_phase=None,
+                 alarm_cause=None):
         self._clock = clock
         self._last_activity = clock()
         self._distances = deque(maxlen=self.WINDOW_SIZE)
         self._rssi = None
         self._signal_lost = False
-        self._mode = Mode.IDLE
+        self._mode = Mode(mode)
         self._presence = Presence.UNKNOWN
         self._candidate = None
         self._consecutive = 0
-        self._away_phase = None
-        self._alarm_cause = None
+        self._away_phase = AwayPhase(away_phase) if away_phase else None
+        self._alarm_cause = AlarmCause(alarm_cause) if alarm_cause else None
 
     def set_mode(self, mode):
         mode = Mode(mode)
