@@ -4,111 +4,380 @@ import SwiftUI
 struct UWBApp: App {
     var body: some Scene {
         WindowGroup {
-            RangingView()
+            DeviceGuardView()
         }
     }
 }
 
-private struct Reading: Decodable {
-    let rssiDbm: Int?
-    let distanceMeters: Double?
-}
+private struct DeviceGuardView: View {
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var model = DeviceGuardModel()
+    @StateObject private var settings = PairingSettings()
 
-private struct RangingView: View {
-    @AppStorage("lastPiAddress") private var lastPiAddress = ""
-    @State private var piAddress = ""
-    @State private var endpoint: URL?
-    @State private var reading: Reading?
-    @State private var status = ""
-    @FocusState private var editingAddress: Bool
+    private let card = Color(uiColor: .secondarySystemGroupedBackground)
+    private var green: Color { colorScheme == .dark ? .green : Color(red: 0, green: 0.45, blue: 0.23) }
+    private var amber: Color { colorScheme == .dark ? .orange : Color(red: 0.53, green: 0.32, blue: 0.04) }
+    private var red: Color { colorScheme == .dark ? .red : Color(red: 0.73, green: 0.08, blue: 0.10) }
 
     var body: some View {
-        VStack(spacing: 16) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                proximity
+                modePicker
+                if let error = model.error {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(red)
+                }
+                alarmCard
+                recentEvents
+            }
+            .padding(20)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .refreshable { await model.request() }
+        .task(id: phase == .active ? model.pairingRevision : nil) {
+            if phase == .active {
+                await model.monitorRelay()
+            } else {
+                model.stopRelay()
+            }
+        }
+        .task(id: phase == .active ? model.piHost + model.pairingRevision.uuidString : nil) {
+            if phase == .active { await model.pollLocal() }
+        }
+        .sheet(isPresented: $settings.isPresented) {
+            PairingSheet(model: model, settings: settings)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                TextField("Pi hostname or IPv4 address", text: $piAddress)
-                    .textFieldStyle(.roundedBorder)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .focused($editingAddress)
-                    .submitLabel(.go)
-                    .onSubmit(connect)
-                Button("connect", action: connect)
+                Text("DeviceGuard")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Settings", systemImage: "gearshape", action: openSettings)
+                    .labelStyle(.iconOnly)
+                    .font(.title3)
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
             }
 
-            if let distance = reading?.distanceMeters {
-                Text("\(distance, specifier: "%.1f") m")
-                    .font(.largeTitle.monospacedDigit())
-                    .accessibilityLabel("distance: \(distance, specifier: "%.1f") meters")
+            if !model.isPaired {
+                Button("Pair with Pi", action: openSettings)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                let connection = if model.localSnapshot != nil { "Pi connected" }
+                                 else if model.remoteConfirmed { "Pi via ntfy" }
+                                 else if model.requestID != nil { "Connecting to Pi..." }
+                                 else { "Waiting for Pi" }
+                Label(connection, systemImage: "circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(model.canControl ? green : .secondary)
             }
-            if let rssi = reading?.rssiDbm {
-                Text("RSSI: \(rssi) dBm")
+        }
+    }
+
+    private func openSettings() {
+        settings.loadRadii(model.status?.radii)
+        settings.isPresented = true
+    }
+
+    private var proximity: some View {
+        let readings = model.status
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Laptop proximity")
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let distance = readings?.distanceMeters {
+                        Text("\(distance, format: .number.precision(.fractionLength(1))) m")
+                            .font(.largeTitle.bold().monospacedDigit())
+                            .accessibilityLabel("Estimated distance \(distance, format: .number.precision(.fractionLength(1))) meters")
+                    } else {
+                        Text("Unavailable")
+                            .font(.title2.bold())
+                    }
+                    if let rssi = readings?.rssiDbm {
+                        Text("RSSI: \(rssi) dBm")
+                            .monospacedDigit()
+                    } else {
+                        Text("RSSI unavailable")
+                    }
+                    if model.localSnapshot == nil, readings?.distanceMeters != nil {
+                        Text("Last Pi reading")
+                            .font(.footnote)
+                    } else if model.canControl, readings?.rssiDbm == nil {
+                        Text("Waiting for Mac samples")
+                            .font(.footnote)
+                    }
+                }
+                .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+                radarPlaceholder
             }
-            if !status.isEmpty {
-                Text(status)
+            switch readings?.presence {
+            case .inside: Text("Inside area").foregroundStyle(green)
+            case .outside: Text("Outside area").foregroundStyle(amber)
+            default: Text("Waiting for readings").foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(card, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var radarPlaceholder: some View {
+        ZStack {
+            Circle().fill(green.opacity(0.07))
+            ForEach([1.0, 0.68, 0.36], id: \.self) { size in
+                Circle()
+                    .strokeBorder(green.opacity(0.28), lineWidth: 1)
+                    .scaleEffect(size)
+            }
+            Circle()
+                .fill(.secondary)
+                .frame(width: 7, height: 7)
+        }
+        .frame(width: 80, height: 80)
+        .accessibilityHidden(true)
+    }
+
+    private var modePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("Operating mode")
+            if let status = model.status {
+                Picker("Operating mode", selection: Binding(
+                    get: { model.status?.mode ?? status.mode },
+                    set: { mode in Task { await model.request(.mode(mode)) } }
+                )) {
+                    ForEach(GuardMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                            .disabled(status.alarmActive && mode == .away)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!model.canControl || model.requestID != nil)
+            } else {
+                Text("Waiting for Pi status")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-        }
-        .padding()
-        .onAppear {
-            if piAddress.isEmpty {
-                piAddress = lastPiAddress
-            }
-        }
-        .task(id: endpoint) {
-            if let endpoint {
-                await poll(endpoint)
+            if model.requestID != nil {
+                ProgressView("Waiting for Pi...")
+                    .font(.footnote)
             }
         }
     }
 
-    private func connect() {
-        let host = piAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard host.range(of: #"^[a-zA-Z0-9.-]+$"#, options: .regularExpression) != nil else {
-            endpoint = nil
-            reading = nil
-            status = "enter hostname"
+    @ViewBuilder
+    private var alarmCard: some View {
+        if let status = model.status {
+            if status.alarmActive {
+                shieldCard("Alarm triggered", icon: "exclamationmark.shield", color: red) {
+                    if let cause = status.alarmCause { Text(cause.description).font(.subheadline) }
+                    Button {
+                        Task { await model.request(.mode(.idle)) }
+                    } label: {
+                        Text("Disable alarm")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(red)
+                    .foregroundStyle(.white)
+                    .disabled(!model.canControl || model.requestID != nil)
+                }
+            } else {
+                switch status.mode {
+                case .idle:
+                    shieldCard("Alarm disarmed", icon: "checkmark.shield", color: green) { EmptyView() }
+                case .away:
+                    shieldCard("Away mode", icon: "figure.walk", color: amber) {
+                        Text(status.awayPhase == "waiting_for_return"
+                             ? "Waiting for the laptop to return."
+                             : "Waiting for the laptop to leave.")
+                            .font(.subheadline)
+                    }
+                case .alarm:
+                    shieldCard("Alarm enabled", icon: "lock.shield", color: amber) { EmptyView() }
+                }
+            }
+        }
+    }
+
+    private func shieldCard<Content: View>(
+        _ title: String, icon: String, color: Color, @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.title)
+                .accessibilityHidden(true)
+            Text(title).font(.title2.bold())
+            content()
+        }
+        .foregroundStyle(color)
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .frame(maxWidth: .infinity, minHeight: 120)
+        .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var recentEvents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("Recent events")
+            if model.events.isEmpty {
+                Text("No events yet")
+                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .padding(.vertical, 8)
+            }
+            TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 60)) { context in
+                VStack(spacing: 8) {
+                    ForEach(model.events) { event in
+                        eventRow(event, now: context.date)
+                    }
+                }
+            }
+        }
+    }
+
+    private func eventRow(_ event: GuardEvent, now: Date) -> some View {
+        let time = Text(event.age(at: now)).foregroundStyle(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(event.title).fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 12)
+                time.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(event.title)
+                time
+            }
+        }
+        .font(.subheadline)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(card, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .textCase(.uppercase)
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private final class PairingSettings: ObservableObject {
+    @Published var isPresented = false
+    @Published var pairing = ""
+    @Published var entry = ""
+    @Published var exit = ""
+    @Published var error: String?
+
+    func loadRadii(_ radii: GuardRadii?) {
+        entry = radii?.entryMeters.formatted(.number.grouping(.never)) ?? ""
+        exit = radii?.exitMeters.formatted(.number.grouping(.never)) ?? ""
+    }
+
+    var radii: GuardRadii? {
+        let decimalSeparator = Locale.current.decimalSeparator ?? "."
+        let values = [entry, exit].compactMap {
+            Double($0.replacingOccurrences(of: decimalSeparator, with: "."))
+        }
+        guard values.count == 2, values[0] > 0, values[0] < values[1], values[1].isFinite else {
+            return nil
+        }
+        return GuardRadii(entryMeters: values[0], exitMeters: values[1])
+    }
+}
+
+private struct PairingSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: DeviceGuardModel
+    @ObservedObject var settings: PairingSettings
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if model.isPaired {
+                    Section {
+                        radiusField("Entry radius", value: $settings.entry)
+                        radiusField("Exit radius", value: $settings.exit)
+                        Button("Save radii", action: saveRadii)
+                            .disabled(!model.canControl || model.requestID != nil
+                                      || (settings.radii != nil && settings.radii == model.status?.radii))
+                        if model.requestID != nil { ProgressView("Waiting for Pi...") }
+                        if let error = model.error { Text(error).foregroundStyle(.red) }
+                    } header: {
+                        Text("Protected area")
+                    } footer: {
+                        Text("The laptop is inside below the entry radius and outside above the exit radius.")
+                    }
+                }
+                Section("Pairing") {
+                    SecureField(model.isPaired ? "Replace pairing (optional)" : "Pairing JSON", text: $settings.pairing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    PasteButton(payloadType: String.self) { values in
+                        if let value = values.first { settings.pairing = value }
+                    }
+                    Button(model.isPaired ? "Update pairing" : "Pair with Pi", action: savePairing)
+                        .disabled(settings.pairing.isEmpty)
+                }
+                if let error = settings.error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("Pi settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .onDisappear {
+            settings.pairing = ""
+            settings.error = nil
+        }
+        .onChange(of: model.status?.radii) { _, radii in
+            if settings.entry.isEmpty && settings.exit.isEmpty { settings.loadRadii(radii) }
+        }
+    }
+
+    private func radiusField(_ title: String, value: Binding<String>) -> some View {
+        LabeledContent(title) {
+            TextField(title, text: value)
+                .labelsHidden()
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing)
+                .frame(minWidth: 48)
+            Text("m").foregroundStyle(.secondary)
+        }
+    }
+
+    private func saveRadii() {
+        guard let radii = settings.radii else {
+            settings.error = "Enter a positive entry radius and a larger exit radius."
             return
         }
-
-        editingAddress = false
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host
-        components.port = 8765
-        components.path = "/reading"
-        if let url = components.url, url != endpoint {
-            lastPiAddress = host
-            reading = nil
-            status = "connecting..."
-            endpoint = url
-        }
+        settings.error = nil
+        Task { await model.request(.radii(radii)) }
     }
 
-    private func poll(_ endpoint: URL) async {
-        let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
-        while !Task.isCancelled {
-            do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                try Task.checkCancellation()
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                    throw URLError(.badServerResponse)
-                }
-                let sample = try JSONDecoder().decode(Reading.self, from: data)
-                reading = sample
-                if sample.rssiDbm == nil {
-                    status = "waiting for RSSI samples"
-                } else if sample.distanceMeters == nil {
-                    status = "waiting for calibration"
-                } else {
-                    status = ""
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                reading = nil
-                status = "can’t reach server"
-            }
-            try? await Task.sleep(for: .seconds(1))
+    private func savePairing() {
+        do {
+            try model.pair(settings.pairing)
+            dismiss()
+        } catch {
+            settings.error = error.localizedDescription
         }
     }
 }

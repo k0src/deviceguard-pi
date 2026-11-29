@@ -84,7 +84,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' TERM INT
 
-password=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+script_dir=$(dirname "$0")
+password_file="$script_dir/hotspot-password"
+password=$(cat "$password_file" 2>/dev/null || true)
+if [[ ! $password =~ ^[a-f0-9]{16}$ ]]; then
+  password=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+  (umask 077; printf '%s\n' "$password" > "$password_file")
+fi
 ok set_network "$ap" ssid '"Pi-Ranging-Test"'
 ok set_network "$ap" mode 2
 ok set_network "$ap" frequency 2437
@@ -110,7 +116,6 @@ ip -4 addr replace "$test_address" dev "$ap_interface"
 address_added=1
 echo "Join Pi-Ranging-Test with password $password"
 if [ "$mode" = --serve ]; then
-  script_dir=$(dirname "$0")
   ntfy_args=()
   if [ -f "$script_dir/deviceguard-ntfy.json" ]; then
     ntfy_args=(--ntfy-config "$script_dir/deviceguard-ntfy.json")

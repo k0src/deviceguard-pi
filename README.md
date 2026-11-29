@@ -1,47 +1,27 @@
 # DeviceGuard
 
-The Mac measures the Pi hotspot's Wi-Fi signal. The Pi estimates distance, runs the alarm, and records events in SQLite. The iPhone can read local status on home Wi-Fi and receive push alerts through the ntfy Home Screen app.
+The Pi runs the controller, estimates distance from the Mac's RSSI samples, and records alarm events. The Mac measures the Pi hotspot's signal. The iPhone stays on regular Wi-Fi and uses the Pi's HTTP API for readings and controls. Away from home Wi-Fi, DeviceGuard uses ntfy. The ntfy Home Screen app delivers lock-screen alerts.
 
-## Update and start the Pi
+## Start DeviceGuard
 
-On the Mac, join home Wi-Fi and run this from the project folder. Set `pi_ip` to the Pi's current home-network IPv4 address. The Pi uses `wlan0` for the hotspot in this example.
+Plug the USB Wi-Fi adapter into the Pi. Start with the Pi and Mac on your regular network and the Mac about one meter from the Pi. From the project folder on the Mac, run:
 
 ```bash
-pi_ip=10.0.0.12
-scp pi/check-link.sh pi/ranging.py pi/deviceguard.py pi/deviceguard_service.py pi/deviceguard_ntfy.py "pi@$pi_ip:wifi-ranging/" &&
-ssh -4 -T "pi@$pi_ip" 'bash -s' <<'PI'
-set -e
-cd "$HOME/wifi-ranging"
-python3 deviceguard_ntfy.py setup
-read -r client_addr client_port pi_ip server_port <<< "$SSH_CONNECTION"
-sudo systemctl stop 'wifi-ranging-live-*.service'
-unit="wifi-ranging-live-$(date +%s)"
-sudo systemd-run --unit="$unit" /bin/bash "$PWD/check-link.sh" "$pi_ip" --serve wlan0 192.168.37.1/24 192.168.37.2
-sleep 5
-sudo journalctl -u "$unit" -o cat -n 12 --no-pager
-PI
+./start.sh
 ```
 
-Copy the notification topic from the setup output into the ntfy Home Screen app on the iPhone. Setup keeps the existing pairing when run again. To reuse a specific subscription on first setup, pass its prefix (everything before `-alarm-notifications`) to `setup`.
+The script connects to the Pi, updates and starts the controller, chooses a free hotspot subnet, joins **Pi-Ranging-Test** on the Mac, and starts RSSI reporting. Enter your password if SSH or macOS asks. If the script can't find `raspberrypi.local`, enter your Pi's address or SSH hostname when it prompts. If macOS blocks the automatic join, the script shows the Wi-Fi name and password and resumes after you join in the Wi-Fi menu.
 
-## Test the alarm
+Leave the terminal running while monitoring. Press **Ctrl-C** to stop RSSI reporting. The script attempts to restore the Mac's previous Wi-Fi network. The Pi continues running and can detect the loss of samples.
 
-1. On the Mac, join **Pi-Ranging-Test** using the password printed during startup. In one Terminal tab, keep the Mac about one meter from the Pi while running `bash mac/report-rssi.sh 192.168.37.1 192.168.37.2`. Leave it printing samples.
-2. From a second Mac Terminal tab, check status and wait for `presence` to be `inside` before arming.
+## Pair the iPhone once
 
-   ```bash
-   curl --noproxy 192.168.37.1 --interface 192.168.37.2 -sS http://192.168.37.1:8765/status
-   curl --noproxy 192.168.37.1 --interface 192.168.37.2 -sS -H 'Content-Type: application/json' -d '{"mode":"alarm"}' http://192.168.37.1:8765/mode
-   ```
+1. Open `iPhone/UWB.xcodeproj` in Xcode, select the iPhone, and press **Run**.
+2. If DeviceGuard needs pairing, use `./start.sh --pair` as the startup command. It also copies the Pi's pairing JSON to the Mac clipboard. Use Universal Clipboard to paste it in **DeviceGuard → Pair with Pi**, then allow Local Network access.
+3. For lock-screen alerts, subscribe the ntfy Home Screen app to the notification topic printed by the startup script.
 
-3. Put the iPhone on cellular and lock it. Switch the Mac back to home Wi-Fi. After about ten seconds without samples, the iPhone should receive a **DeviceGuard alarm** push.
-4. From the Mac on home Wi-Fi, fetch a fresh status and disarm via ntfy. Each command waits for the Pi's reply.
+## Check it works
 
-   ```bash
-   ssh -4 pi@10.0.0.12 'python3 ~/wifi-ranging/deviceguard_ntfy.py status'
-   ssh -4 pi@10.0.0.12 'python3 ~/wifi-ranging/deviceguard_ntfy.py mode idle'
-   ```
-
-The first reply should show an active `signal_lost` alarm. The second should show Idle mode and the event's clear time. The Pi keeps pending alarm notifications in SQLite and retries delivery after its internet connection returns.
-
-On home Wi-Fi, the iPhone can also read `/reading` or `/status` at the address from the startup log. To shut down the Pi service, use `ssh -4 pi@10.0.0.12 "sudo systemctl stop 'wifi-ranging-live-*.service'"`.
+1. Once the Mac prints `Sent ... dBm`, open DeviceGuard on the iPhone while it is on regular Wi-Fi. Confirm that RSSI and distance update.
+2. The Pi defaults to a **6 m entry radius** and a **10 m exit radius**. Change them in the app settings if needed. The Pi keeps its previous presence state between the two radii and saves your settings.
+3. When the app shows **Inside area**, select **Alarm**. Stop the Mac reporter or move it out of range. The Pi triggers the alarm after about ten seconds without samples. Tap **Disable alarm** to clear it.

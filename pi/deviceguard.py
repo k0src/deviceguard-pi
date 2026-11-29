@@ -34,12 +34,11 @@ class ModeRejected(ValueError):
 class AlarmController:
     WINDOW_SIZE = 5
     CONFIRMATION_READINGS = 3
-    ENTRY_METERS = 3.0
-    EXIT_METERS = 5.0
+    DEFAULT_RADII = (6.0, 10.0)
     SIGNAL_TIMEOUT = 10.0
 
     def __init__(self, clock=time.monotonic, mode=Mode.IDLE, away_phase=None,
-                 alarm_cause=None):
+                 alarm_cause=None, radii=DEFAULT_RADII):
         self._clock = clock
         self._last_activity = clock()
         self._distances = deque(maxlen=self.WINDOW_SIZE)
@@ -51,6 +50,20 @@ class AlarmController:
         self._consecutive = 0
         self._away_phase = AwayPhase(away_phase) if away_phase else None
         self._alarm_cause = AlarmCause(alarm_cause) if alarm_cause else None
+        self.set_radii(*radii)
+
+    def set_radii(self, entry, exit):
+        error = "Enter an entry radius above zero and a larger exit radius."
+        if type(entry) not in (int, float) or type(exit) not in (int, float):
+            raise ValueError(error)
+        try:
+            entry, exit = float(entry), float(exit)
+        except OverflowError:
+            raise ValueError(error)
+        if not 0 < entry < exit or not math.isfinite(exit):
+            raise ValueError(error)
+        self._entry_meters, self._exit_meters = entry, exit
+        self._reset_candidate()
 
     def set_mode(self, mode):
         mode = Mode(mode)
@@ -104,6 +117,7 @@ class AlarmController:
             "alarmCause": self._alarm_cause.value if self._alarm_cause else None,
             "distanceMeters": mean(self._distances) if self._distances else None,
             "rssiDbm": self._rssi,
+            "radii": {"entryMeters": self._entry_meters, "exitMeters": self._exit_meters},
         }
 
     def _signal_timed_out(self):
@@ -129,9 +143,9 @@ class AlarmController:
         if len(self._distances) < self.WINDOW_SIZE:
             return None
         distance = mean(self._distances)
-        if distance < self.ENTRY_METERS:
+        if distance < self._entry_meters:
             candidate = Presence.INSIDE
-        elif distance > self.EXIT_METERS:
+        elif distance > self._exit_meters:
             candidate = Presence.OUTSIDE
         else:
             self._reset_candidate()

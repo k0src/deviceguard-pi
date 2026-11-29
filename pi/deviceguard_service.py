@@ -2,12 +2,13 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 
-from deviceguard import AlarmController, ModeRejected
+from deviceguard import AlarmController
 
 
 class DeviceGuardService:
-    def __init__(self, database, clock=time.monotonic, notifications=False):
+    def __init__(self, database, clock=time.monotonic, notifications=False, local_host=None):
         self._notifications = notifications
+        self._local_host = local_host
         self._database = sqlite3.connect(database)
         self._database.row_factory = sqlite3.Row
         self._database.executescript("""
@@ -30,6 +31,11 @@ class DeviceGuardService:
                 id TEXT PRIMARY KEY,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS radii (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                entry_meters REAL NOT NULL,
+                exit_meters REAL NOT NULL
+            );
         """)
         state = self._database.execute(
             "SELECT mode, away_phase FROM controller WHERE id = 1"
@@ -39,7 +45,13 @@ class DeviceGuardService:
         if self._last_alarm is not None and self._last_alarm["clearedAt"] is None:
             cause = self._last_alarm["cause"]
         mode, away_phase = state if state is not None else ("idle", None)
-        self._controller = AlarmController(clock, mode, away_phase, cause)
+        radii = self._database.execute(
+            "SELECT entry_meters, exit_meters FROM radii WHERE id = 1"
+        ).fetchone()
+        self._controller = AlarmController(
+            clock, mode, away_phase, cause,
+            radii if radii is not None else AlarmController.DEFAULT_RADII,
+        )
         self._saved_state = (mode, away_phase, cause)
 
     def close(self):
@@ -61,25 +73,34 @@ class DeviceGuardService:
         with self._database:
             self._save_state()
 
-    def run_remote_command(self, request_id, expires_at, mode=None):
+    def run_command(self, command):
         self.tick()
+        if command["type"] == "getStatus":
+            return {"status": self.status(), "error": None}
         with self._database:
             self._database.execute(
                 "DELETE FROM remote_commands WHERE expires_at <= ?", (int(time.time()),)
             )
             inserted = self._database.execute(
                 "INSERT OR IGNORE INTO remote_commands (id, expires_at) VALUES (?, ?)",
-                (request_id, expires_at),
+                (command["requestId"], command["expiresAt"]),
             )
             if not inserted.rowcount:
                 return None
             error = None
-            if mode is not None:
-                try:
-                    self._controller.set_mode(mode)
-                except ModeRejected as exc:
-                    error = str(exc)
-                self._save_state()
+            try:
+                if command["type"] == "setMode":
+                    self._controller.set_mode(command["mode"])
+                    self._save_state()
+                elif command["type"] == "setRadii":
+                    self._controller.set_radii(command.get("entryMeters"), command.get("exitMeters"))
+                    radii = self._controller.status()["radii"]
+                    self._database.execute(
+                        "INSERT OR REPLACE INTO radii VALUES (1, ?, ?)",
+                        (radii["entryMeters"], radii["exitMeters"]),
+                    )
+            except ValueError as exc:
+                error = str(exc)
         return {"status": self.status(), "error": error}
 
     def pending_notification(self):
@@ -100,6 +121,7 @@ class DeviceGuardService:
     def status(self):
         status = self._controller.status()
         status["lastAlarm"] = dict(self._last_alarm) if self._last_alarm else None
+        status["localHost"] = self._local_host
         return status
 
     def _read_last_alarm(self):

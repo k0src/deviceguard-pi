@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 from deviceguard import Mode, ModeRejected
-from deviceguard_ntfy import Ntfy, RemoteBridge
+from deviceguard_ntfy import Ntfy, RemoteBridge, signed_status, valid_command
 from deviceguard_service import DeviceGuardService
 
 PORT = 8765
@@ -76,6 +76,9 @@ class ReadingsHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path == "/command" and self.server.ntfy is not None:
+            self.signed_command()
+            return
         if not self.server.accepts_samples:
             self.send_error(404)
             return
@@ -110,6 +113,25 @@ class ReadingsHandler(BaseHTTPRequestHandler):
         if not 0 < length <= 128:
             raise ValueError("Invalid request length")
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def signed_command(self):
+        ntfy = self.server.ntfy
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError()
+            command = ntfy.verify(self.rfile.read(length).decode("ascii"))
+        except ValueError:
+            self.send_error(400)
+            return
+        if not valid_command(command):
+            self.send_error(403)
+            return
+        reply = self.server.guard.run_command(command)
+        if reply is None:
+            self.send_error(409)
+            return
+        self.send_json(signed_status(ntfy, reply["status"], command["requestId"], reply["error"]))
 
     def change_mode(self):
         try:
@@ -178,7 +200,9 @@ def main():
     with ExitStack() as cleanup:
         guard = None
         if config.state_db:
-            guard = DeviceGuardService(config.state_db, notifications=ntfy is not None)
+            guard = DeviceGuardService(
+                config.state_db, notifications=ntfy is not None, local_host=config.bind
+            )
         if guard is not None:
             cleanup.callback(guard.close)
         servers = []
@@ -188,6 +212,7 @@ def main():
             server.config = config
             server.readings = readings
             server.guard = guard
+            server.ntfy = ntfy
             server.accepts_samples = address == config.sample_bind
             servers.append(server)
 

@@ -6,7 +6,7 @@ from deviceguard import AlarmCause, AlarmController, Mode, ModeRejected
 class AlarmControllerTests(unittest.TestCase):
     def setUp(self):
         self.now = 0
-        self.controller = AlarmController(clock=lambda: self.now)
+        self.controller = AlarmController(clock=lambda: self.now, radii=(3, 5))
 
     def sample(self, distance):
         self.now += 1
@@ -122,6 +122,20 @@ class AlarmControllerTests(unittest.TestCase):
         self.now += 9
         self.assertEqual(self.sample(2), AlarmCause.SIGNAL_LOST)
         self.assertEqual(self.controller.status()["presence"], "outside")
+
+    def test_updated_radii_apply_to_future_confirmed_readings(self):
+        self.samples(7)
+        self.assertEqual(self.controller.status()["presence"], "outside")
+        self.controller.set_radii(8, 12)
+        self.samples(7)
+        self.assertEqual(self.controller.status()["presence"], "inside")
+        self.controller.set_mode(Mode.ALARM)
+        self.assertEqual(self.samples(10), [])
+        self.assertEqual(self.samples(14), [AlarmCause.LEFT_RADIUS])
+        with self.assertRaises(ValueError):
+            self.controller.set_radii(12, 8)
+        self.assertTrue(self.controller.status()["alarmActive"])
+        self.assertEqual(self.controller.status()["radii"], {"entryMeters": 8, "exitMeters": 12})
 
 
 if __name__ == "__main__":

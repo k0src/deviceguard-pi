@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from http.client import HTTPException
+from ipaddress import IPv4Address
 from urllib.request import Request, urlopen
 
 
@@ -91,9 +92,16 @@ def valid_command(command):
     if (type(expires) is not int or not 0 < expires - int(time.time()) <= COMMAND_LIFETIME + 5
             or not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id)):
         return False
-    return command.get("type") == "getStatus" or (
+    return command.get("type") in ("getStatus", "setRadii") or (
         command.get("type") == "setMode" and command.get("mode") in ("idle", "away", "alarm")
     )
+
+
+def signed_status(ntfy, status, request_id=None, error=None):
+    return ntfy.sign({
+        "type": "status", "requestId": request_id, "sentAt": int(time.time()),
+        "status": status, "error": error
+    })
 
 
 class RemoteBridge:
@@ -126,11 +134,9 @@ class RemoteBridge:
                 break
             if not valid_command(command):
                 continue
-            request_id = command["requestId"]
-            mode = command["mode"] if command["type"] == "setMode" else None
-            reply = self._guard.run_remote_command(request_id, command["expiresAt"], mode)
+            reply = self._guard.run_command(command)
             if reply is not None:
-                self._send_status(reply["status"], request_id, reply["error"])
+                self._send_status(reply["status"], command["requestId"], reply["error"])
 
         status = self._guard.status()
         state = self._state(status)
@@ -140,13 +146,10 @@ class RemoteBridge:
 
     @staticmethod
     def _state(status):
-        return tuple(status[key] for key in ("mode", "presence", "awayPhase", "alarmActive"))
+        return tuple(status[key] for key in ("mode", "presence", "awayPhase", "alarmActive", "radii"))
 
     def _send_status(self, status, request_id=None, error=None):
-        message = self._ntfy.sign({
-            "type": "status", "requestId": request_id, "sentAt": int(time.time()),
-            "status": status, "error": error
-        })
+        message = signed_status(self._ntfy, status, request_id, error)
         self._outgoing.put_nowait(("status", message, None, None))
 
     def _schedule_alert(self):
@@ -259,18 +262,29 @@ def main():
     actions = parser.add_subparsers(dest="action")
     setup_parser = actions.add_parser("setup")
     setup_parser.add_argument("topic_prefix", nargs="?")
+    pairing_parser = actions.add_parser("pairing")
+    pairing_parser.add_argument("--host", help="Pi IPv4 address if running outside SSH")
     actions.add_parser("status")
     mode_parser = actions.add_parser("mode")
     mode_parser.add_argument("mode", choices=("idle", "away", "alarm"))
     args = parser.parse_args()
     if args.action is None:
-        parser.error("Choose setup, status, or mode.")
+        parser.error("Choose setup, pairing, status, or mode.")
     try:
         if args.action == "setup":
             ntfy = setup(args.config, args.topic_prefix)
             print("Notification topic: " + ntfy.topic("notifications"))
             return 0
-        reply = request_status(Ntfy.load(args.config), getattr(args, "mode", None))
+        ntfy = Ntfy.load(args.config)
+        if args.action == "pairing":
+            connection = os.environ.get("SSH_CONNECTION", "").split()
+            host = args.host or (connection[2] if len(connection) == 4 else None)
+            if host is None:
+                raise ValueError("Run through IPv4 SSH or pass --host with the Pi's home-network IPv4 address.")
+            print(json.dumps({"topicPrefix": ntfy.prefix, "key": ntfy.key.hex(),
+                              "localHost": str(IPv4Address(host))}))
+            return 0
+        reply = request_status(ntfy, getattr(args, "mode", None))
     except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, "DeviceGuard: {}\n".format(exc))
     print(json.dumps(reply["status"]))
