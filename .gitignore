@@ -1,0 +1,11 @@
+xcuserdata/
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+Packages/
+Package.pins
+Package.resolved
+*.xcodeproj
+.build/
+*.xcworkspace

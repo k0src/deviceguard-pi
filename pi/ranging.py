@@ -1,0 +1,146 @@
+import argparse
+import json
+import re
+import select
+import shutil
+import subprocess
+import time
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
+
+PORT = 8765
+PATH_LOSS_EXPONENT = 2
+
+
+def read_rssi(interface, peer):
+    try:
+        output = subprocess.check_output(
+            ["iw", "dev", interface, "station", "get", peer],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            universal_newlines=True,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+    signal = re.search(r"^\s*signal avg:\s*(-\d+)\b", output, re.MULTILINE)
+    if signal is None:
+        signal = re.search(r"^\s*signal:\s*(-\d+)\b", output, re.MULTILINE)
+    return int(signal.group(1)) if signal else None
+
+
+class ReadingsHandler(BaseHTTPRequestHandler):
+    timeout = 3
+
+    def do_GET(self):
+        if self.path != "/reading":
+            self.send_error(404)
+            return
+
+        config = self.server.config
+        reference = config.reference_rssi
+        if config.sample_bind:
+            rssi, reference, received_at = self.server.readings.latest
+            if time.monotonic() - received_at > 5:
+                rssi = None
+        else:
+            rssi = read_rssi(config.interface, config.peer)
+        distance = None
+        if rssi is not None and reference is not None:
+            distance = 10 ** ((reference - rssi) / (10 * PATH_LOSS_EXPONENT))
+
+        body = json.dumps({"rssiDbm": rssi, "distanceMeters": distance}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/sample" or not self.server.accepts_samples:
+            self.send_error(404)
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 128:
+                raise ValueError("Invalid sample length")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            rssi = payload["rssiDbm"]
+            reference = payload["referenceRssiDbm"]
+            if any(
+                type(value) is not int or not -127 <= value <= -1
+                for value in (rssi, reference)
+            ):
+                raise ValueError("Invalid RSSI")
+        except (ValueError, TypeError, KeyError):
+            self.send_error(400, "Expected two negative RSSI values in dBm")
+            return
+
+        self.server.readings.latest = (rssi, reference, time.monotonic())
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, format_string, *args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Serve Wi-Fi distance readings to the iPhone."
+    )
+    parser.add_argument(
+        "--bind", required=True, help="IPv4 address of the Pi on the demo network"
+    )
+    parser.add_argument(
+        "--interface", default="wlan0", help="Wi-Fi interface connected to the laptop"
+    )
+    parser.add_argument(
+        "--peer", help="MAC address of the laptop when measuring on the Pi"
+    )
+    parser.add_argument(
+        "--reference-rssi", type=int, help="RSSI in dBm measured at one meter"
+    )
+    parser.add_argument(
+        "--sample-bind", help="Separate hotspot IP address for RSSI reported by the Mac"
+    )
+    config = parser.parse_args()
+
+    if not config.sample_bind:
+        if not config.peer or not re.fullmatch(
+            r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", config.peer
+        ):
+            parser.error("--peer must be a MAC address when measuring on the Pi")
+        if shutil.which("iw") is None:
+            parser.error("The iw command is required when measuring on the Pi.")
+    if config.reference_rssi is not None and config.reference_rssi >= 0:
+        parser.error("--reference-rssi must be negative")
+
+    readings = SimpleNamespace(latest=(None, None, 0))
+    with ExitStack() as cleanup:
+        servers = []
+        for address in filter(None, (config.bind, config.sample_bind)):
+            server = HTTPServer((address, PORT), ReadingsHandler)
+            cleanup.callback(server.server_close)
+            server.config = config
+            server.readings = readings
+            server.accepts_samples = address == config.sample_bind
+            servers.append(server)
+
+        print(
+            "iPhone readings: http://{}:{}/reading".format(config.bind, PORT),
+            flush=True,
+        )
+        try:
+            while True:
+                ready, _, _ = select.select(servers, [], [])
+                for server in ready:
+                    server.handle_request()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
