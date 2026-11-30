@@ -310,28 +310,40 @@ private struct PairingSheet: View {
             Form {
                 if model.isPaired {
                     Section {
-                        radiusField("Entry radius", value: $settings.entry)
-                        radiusField("Exit radius", value: $settings.exit)
-                        Button("Save radii", action: saveRadii)
-                            .disabled(!model.canControl || model.requestID != nil
-                                      || (settings.radii != nil && settings.radii == model.status?.radii))
-                        if model.requestID != nil { ProgressView("Waiting for Pi...") }
-                        if let error = model.error { Text(error).foregroundStyle(.red) }
+                        radiusField("Entry radius (m)", value: $settings.entry)
+                        radiusField("Exit radius (m)", value: $settings.exit)
                     } header: {
                         Text("Protected area")
                     } footer: {
                         Text("The laptop is inside below the entry radius and outside above the exit radius.")
+                    }
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button("Save radii", action: saveRadii)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!model.canControl || model.requestID != nil
+                                          || (settings.radii != nil && settings.radii == model.status?.radii))
+                            if model.requestID != nil { ProgressView("Waiting for Pi...") }
+                            if let error = model.error { Text(error).foregroundStyle(.red) }
+                        }
+                        .listRowBackground(Color.clear)
                     }
                 }
                 Section("Pairing") {
                     SecureField(model.isPaired ? "Replace pairing (optional)" : "Pairing JSON", text: $settings.pairing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    PasteButton(payloadType: String.self) { values in
-                        if let value = values.first { settings.pairing = value }
+                }
+                Section {
+                    HStack(spacing: 12) {
+                        PasteButton(payloadType: String.self) { values in
+                            if let value = values.first { settings.pairing = value }
+                        }
+                        Button(model.isPaired ? "Update pairing" : "Pair with Pi", action: savePairing)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(settings.pairing.isEmpty)
                     }
-                    Button(model.isPaired ? "Update pairing" : "Pair with Pi", action: savePairing)
-                        .disabled(settings.pairing.isEmpty)
+                    .listRowBackground(Color.clear)
                 }
                 if let error = settings.error { Text(error).foregroundStyle(.red) }
             }
@@ -359,7 +371,6 @@ private struct PairingSheet: View {
                 .keyboardType(.decimalPad)
                 .multilineTextAlignment(.trailing)
                 .frame(minWidth: 48)
-            Text("m").foregroundStyle(.secondary)
         }
     }
 

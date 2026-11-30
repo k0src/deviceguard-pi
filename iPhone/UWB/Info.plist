@@ -27,7 +27,5 @@
 			</dict>
 		</dict>
 	</dict>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to the Raspberry Pi on local Wi-Fi for live laptop proximity readings.</string>
 </dict>
 </plist>
