@@ -119,7 +119,7 @@ private struct DeviceGuardView: View {
                 }
                 .foregroundStyle(.primary)
                 Spacer(minLength: 0)
-                radarPlaceholder
+                proximityRadar(distance: readings?.distanceMeters, exitRadius: readings?.radii?.exitMeters)
             }
             switch readings?.presence {
             case .inside: Text("Inside area").foregroundStyle(green)
@@ -132,19 +132,29 @@ private struct DeviceGuardView: View {
         .background(card, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var radarPlaceholder: some View {
-        ZStack {
-            Circle().fill(green.opacity(0.07))
-            ForEach([1.0, 0.68, 0.36], id: \.self) { size in
-                Circle()
-                    .strokeBorder(green.opacity(0.28), lineWidth: 1)
-                    .scaleEffect(size)
-            }
+    private func proximityRadar(distance: Double?, exitRadius: Double?) -> some View {
+        let ringRadius: CGFloat = 34
+        let chartSize: CGFloat = 96
+        let dotSize: CGFloat = 9
+
+        return ZStack {
+            Circle()
+                .fill(green.opacity(0.07))
+                .overlay { Circle().strokeBorder(green.opacity(0.35), lineWidth: 1) }
+                .frame(width: ringRadius * 2, height: ringRadius * 2)
             Circle()
                 .fill(.secondary)
                 .frame(width: 7, height: 7)
+            if let distance, distance.isFinite, distance >= 0,
+               let exitRadius, exitRadius.isFinite, exitRadius > 0 {
+                let offset = min(CGFloat(distance / exitRadius) * ringRadius, (chartSize - dotSize) / 2)
+                Circle()
+                    .fill(green)
+                    .frame(width: dotSize, height: dotSize)
+                    .offset(y: -offset)
+            }
         }
-        .frame(width: 80, height: 80)
+        .frame(width: chartSize, height: chartSize)
         .accessibilityHidden(true)
     }
 
