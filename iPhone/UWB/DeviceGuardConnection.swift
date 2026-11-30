@@ -278,6 +278,7 @@ final class DeviceGuardModel: ObservableObject {
 
     private var pairing = GuardPairing.read()
     private var relayRun: UUID?
+    private var relayStream: URLSessionTask?
     private var localRun: UUID?
     private var localCommandRevision = UUID()
     private var awaitingRemote = false
@@ -349,24 +350,32 @@ final class DeviceGuardModel: ObservableObject {
         guard let relay else { return }
         let run = UUID()
         relayRun = run
+        defer { if relayRun == run { stopRelay() } }
         relayOpen = false
         remoteConfirmed = false
         var delay = 1
         while !Task.isCancelled && relayRun == run {
             do {
                 let bytes = try await relay.listen()
-                defer { bytes.task.cancel() }
+                var refresh: Task<Void, Never>?
+                defer {
+                    refresh?.cancel()
+                    bytes.task.cancel()
+                    if relayRun == run { relayStream = nil }
+                }
+                guard !Task.isCancelled, relayRun == run else { return }
+                relayStream = bytes.task
                 let decoder = JSONDecoder()
                 for try await line in bytes.lines {
                     guard !Task.isCancelled, relayRun == run else { return }
                     guard let event = try? decoder.decode(GuardRelay.Event.self, from: Data(line.utf8)),
                           event.topic == relay.statusTopic else { continue }
-                    if event.event == "open" {
-                        delay = 1
+                    if event.event == "open", !relayOpen {
                         relayOpen = true
-                        if localSnapshot == nil { await request() }
+                        refresh = Task { await pollRemote(run: run) }
                     } else if let reply = relay.reply(from: event) {
                         accept(reply)
+                        if remoteConfirmed { delay = 1 }
                     }
                 }
             } catch {
@@ -383,9 +392,18 @@ final class DeviceGuardModel: ObservableObject {
 
     func stopRelay() {
         relayRun = nil
+        relayStream?.cancel()
+        relayStream = nil
         relayOpen = false
         remoteConfirmed = false
         finishRequest()
+    }
+
+    private func pollRemote(run: UUID) async {
+        while !Task.isCancelled && relayRun == run && relayOpen {
+            if localSnapshot == nil { await request() }
+            try? await Task.sleep(for: .seconds(15))
+        }
     }
 
     private func newID() -> String {
@@ -425,7 +443,10 @@ final class DeviceGuardModel: ObservableObject {
             if case .status = action, localSnapshot != nil {
                 finishRequest()
             } else {
+                remoteConfirmed = false
+                relayOpen = false
                 finishRequest(error: "The Pi did not reply. Pull down to refresh.")
+                relayStream?.cancel()
             }
         }
         do {

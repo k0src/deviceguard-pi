@@ -1,5 +1,7 @@
 import argparse
+import hmac
 import json
+import os
 import re
 import select
 import shutil
@@ -82,6 +84,9 @@ class ReadingsHandler(BaseHTTPRequestHandler):
         if not self.server.accepts_samples:
             self.send_error(404)
             return
+        if self.path == "/shutdown" and self.server.shutdown_token:
+            self.request_shutdown()
+            return
         if self.path == "/mode" and self.server.guard is not None:
             self.change_mode()
             return
@@ -105,6 +110,15 @@ class ReadingsHandler(BaseHTTPRequestHandler):
         self.server.readings.latest = (rssi, reference, time.monotonic())
         if self.server.guard is not None:
             self.server.guard.record_reading(estimate_distance(rssi, reference), rssi)
+        self.send_response(204)
+        self.end_headers()
+
+    def request_shutdown(self):
+        supplied = self.headers.get("X-DeviceGuard-Shutdown", "").encode("utf-8")
+        if not hmac.compare_digest(self.server.shutdown_token, supplied):
+            self.send_error(403)
+            return
+        self.server.readings.stopping = True
         self.send_response(204)
         self.end_headers()
 
@@ -196,7 +210,8 @@ def main():
     if config.reference_rssi is not None and config.reference_rssi >= 0:
         parser.error("--reference-rssi must be negative")
 
-    readings = SimpleNamespace(latest=(None, None, 0))
+    readings = SimpleNamespace(latest=(None, None, 0), stopping=False)
+    shutdown_token = os.environ.get("DEVICEGUARD_SHUTDOWN_TOKEN", "").encode("ascii")
     with ExitStack() as cleanup:
         guard = None
         if config.state_db:
@@ -214,6 +229,7 @@ def main():
             server.guard = guard
             server.ntfy = ntfy
             server.accepts_samples = address == config.sample_bind
+            server.shutdown_token = shutdown_token
             servers.append(server)
 
         remote = RemoteBridge(ntfy, guard) if ntfy else None
@@ -232,6 +248,10 @@ def main():
                     guard.tick()
                 for server in ready:
                     server.handle_request()
+                    if readings.stopping:
+                        # Let the Mac receive the response before the hotspot is removed.
+                        time.sleep(0.5)
+                        return
                 if remote is not None:
                     remote.step()
         except KeyboardInterrupt:

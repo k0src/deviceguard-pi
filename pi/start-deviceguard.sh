@@ -90,7 +90,9 @@ if [ -z "$hotspot_ip" ] || [ -z "$mac_ip" ]; then
 fi
 
 unit="wifi-ranging-live-$(date +%s)-$$"
-sudo -n systemd-run --unit="$unit" /bin/bash "$project/check-link.sh" \
+shutdown_token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+sudo -n systemd-run --unit="$unit" --setenv="DEVICEGUARD_SHUTDOWN_TOKEN=$shutdown_token" \
+  /bin/bash "$project/check-link.sh" \
   "$pi_ip" --serve "$ap_interface" "$hotspot_ip/24" "$mac_ip" >&2
 
 probe_http() {
@@ -115,7 +117,8 @@ startup_problem="The hotspot password file is unavailable."
 for ((attempt = 0; attempt < 24; attempt++)); do
   password=$(sudo -n cat -- "$project/hotspot-password" 2>/dev/null || true)
   if [[ $password =~ ^[a-f0-9]{16}$ ]] && startup_problem=$(probe_http 2>&1); then
-    printf 'DEVICEGUARD_READY\t%s\t%s\t%s\t%s\n' "$pi_ip" "$hotspot_ip" "$mac_ip" "$password"
+    printf 'DEVICEGUARD_READY\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$pi_ip" "$hotspot_ip" "$mac_ip" "$password" "$unit" "$shutdown_token"
     printf '%s\n' "$topic"
     exit 0
   fi

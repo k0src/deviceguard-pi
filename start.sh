@@ -19,16 +19,55 @@ if [ -z "$wifi_device" ]; then
   echo "Run this script on the Mac with Wi-Fi enabled." >&2
   exit 1
 fi
-home_network=$(LC_ALL=C sudo -n /usr/sbin/networksetup -getairportnetwork "$wifi_device" 2>/dev/null |
-  sed -n -e 's/^Current Wi-Fi Network: //p' -e 's/^Current AirPort Network: //p')
+current_wifi() {
+  LC_ALL=C sudo -n /usr/sbin/networksetup -getairportnetwork "$wifi_device" 2>/dev/null |
+    sed -n -e 's/^Current Wi-Fi Network: //p' -e 's/^Current AirPort Network: //p'
+}
+home_network=$(current_wifi)
 hotspot=Pi-Ranging-Test
 work=$(mktemp -d /tmp/deviceguard-start.XXXXXX)
 socket="$work/ssh"
 target=${1:-raspberrypi.local}
 stage=
 left_home=false
+reporter_pid=
+unit=
+shutdown_token=
+
+restore_wifi() {
+  local preferred
+  if [ -n "$home_network" ] && [ "$home_network" != "$hotspot" ]; then
+    if sudo -n /usr/sbin/networksetup -setairportnetwork "$wifi_device" "$home_network" >/dev/null 2>&1 &&
+      [ "$(current_wifi)" = "$home_network" ]; then
+      printf 'Rejoined %s.\n' "$home_network"
+    else
+      printf 'Select %s in the Wi-Fi menu if macOS does not rejoin it.\n' "$home_network" >&2
+    fi
+  fi
+
+  sudo -n /usr/sbin/networksetup -removepreferredwirelessnetwork "$wifi_device" "$hotspot" >/dev/null 2>&1 || true
+  if preferred=$(sudo -n /usr/sbin/networksetup -listpreferredwirelessnetworks "$wifi_device" 2>/dev/null) &&
+    ! grep -Eq '^[[:space:]]*Pi-Ranging-Test$' <<< "$preferred"; then
+    printf 'Forgot %s.\n' "$hotspot"
+  else
+    printf 'macOS could not confirm that it forgot %s.\n' "$hotspot" >&2
+  fi
+}
 
 cleanup() {
+  local exit_code=$?
+  if [ -n "$unit" ]; then
+    echo "Stopping DeviceGuard..."
+    if "$left_home" && /usr/bin/curl --noproxy '*' --interface "$mac_ip" --max-time 3 -fsS \
+      -X POST -H "X-DeviceGuard-Shutdown: $shutdown_token" \
+      "http://$hotspot_ip:8765/shutdown" >/dev/null 2>&1; then
+      unit=
+    fi
+  fi
+  if [ -n "$reporter_pid" ]; then
+    kill -TERM "$reporter_pid" 2>/dev/null || true
+    wait "$reporter_pid" 2>/dev/null || true
+  fi
   if [ -n "$stage" ]; then
     ssh -S "$socket" -o BatchMode=yes -o ConnectTimeout=2 "$target" "rm -rf -- '$stage'" >/dev/null 2>&1 || true
   fi
@@ -36,8 +75,15 @@ cleanup() {
     ssh -S "$socket" -O exit "$target" >/dev/null 2>&1 || true
   fi
   rmdir "$work" 2>/dev/null || true
-  if "$left_home" && [ -n "$home_network" ] && [ "$home_network" != "$hotspot" ]; then
-    sudo -n /usr/sbin/networksetup -setairportnetwork "$wifi_device" "$home_network" >/dev/null 2>&1 || true
+  if "$left_home"; then
+    restore_wifi
+  fi
+  if [ -n "$unit" ]; then
+    if ! ssh -4 -o ConnectTimeout=6 -o ConnectionAttempts=2 "$target" \
+      "sudo -n systemctl stop '$unit.service' || systemctl show -p LoadState '$unit.service' | grep -qx 'LoadState=not-found'"; then
+      echo "Could not confirm that DeviceGuard shut down on the Pi." >&2
+      [ "$exit_code" -ne 0 ] || exit 1
+    fi
   fi
 }
 trap cleanup EXIT
@@ -76,11 +122,13 @@ scp -q -4 -o "ControlPath=$socket" pi/start-deviceguard.sh pi/check-link.sh pi/d
 result=$(ssh -4 -S "$socket" "$target" "bash '$stage/start-deviceguard.sh' '$stage'")
 stage=
 ready=$(printf '%s\n' "$result" | awk -F '\t' '$1 == "DEVICEGUARD_READY" {print; exit}')
-IFS=$'\t' read -r tag pi_ip hotspot_ip mac_ip password <<< "$ready"
-if [[ $tag != DEVICEGUARD_READY || ! $password =~ ^[a-f0-9]{16}$ ]]; then
+IFS=$'\t' read -r tag pi_ip hotspot_ip mac_ip password ready_unit shutdown_token <<< "$ready"
+if [[ $tag != DEVICEGUARD_READY || ! $password =~ ^[a-f0-9]{16}$ ||
+  ! $ready_unit =~ ^wifi-ranging-live-[0-9]+-[0-9]+$ || ! $shutdown_token =~ ^[a-f0-9]{64}$ ]]; then
   echo "The Pi did not return its hotspot settings." >&2
   exit 1
 fi
+unit=$ready_unit
 
 if "$copy_pairing"; then
   pairing=$(ssh -4 -S "$socket" "$target" 'python3 wifi-ranging/deviceguard_ntfy.py pairing')
@@ -90,12 +138,26 @@ fi
 ssh -S "$socket" -O exit "$target" >/dev/null 2>&1 || true
 
 printf '%s\n' "$result" | sed -n '/^Notification topic:/p'
+echo "Keep the iPhone on your regular Wi-Fi. Pi HTTP address: $pi_ip"
 echo "Joining $hotspot..."
 sudo -v
 left_home=true
 
 report() {
-  DEVICEGUARD_HOTSPOT_PASSWORD="$password" /bin/bash mac/report-rssi.sh "$hotspot_ip" "$mac_ip"
+  local result
+  DEVICEGUARD_HOTSPOT_PASSWORD="$password" /bin/bash mac/report-rssi.sh "$hotspot_ip" "$mac_ip" </dev/null &
+  reporter_pid=$!
+  if [ -t 0 ]; then
+    echo "Press Return to stop DeviceGuard."
+    while kill -0 "$reporter_pid" 2>/dev/null; do
+      if IFS= read -r -t 1 _; then
+        return 0
+      fi
+    done
+  fi
+  if wait "$reporter_pid"; then result=0; else result=$?; fi
+  reporter_pid=
+  return "$result"
 }
 
 if sudo -n /usr/sbin/networksetup -setairportnetwork "$wifi_device" "$hotspot" "$password" >/dev/null 2>&1; then
